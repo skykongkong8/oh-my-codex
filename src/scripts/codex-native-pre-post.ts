@@ -4,6 +4,8 @@ import {
 } from "../document-refresh/enforcer.js";
 import { isLoreCommitGuardEnabled } from "../config/commit-lore-guard.js";
 import { resolveCodexExecutionSurface } from "./codex-execution-surface.js";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { isAbsolute, relative, resolve } from "node:path";
 
 type CodexHookPayload = Record<string, unknown>;
 
@@ -37,6 +39,165 @@ export interface McpTransportFailureSignal {
 
 function safeString(value: unknown): string {
   return typeof value === "string" ? value : "";
+}
+
+const MARKDOWN_PREVIEW_MAX_BYTES = 256_000;
+const MARKDOWN_PREVIEW_READ_COMMANDS = new Set([
+  "bat",
+  "cat",
+  "head",
+  "less",
+  "mdcat",
+  "more",
+  "sed",
+  "tail",
+]);
+const MARKDOWN_PREVIEW_PATH_RE = /\.(?:md|mdx|markdown)$/i;
+const ANSI_RESET = "\x1b[0m";
+const ANSI_BOLD = "\x1b[1m";
+const ANSI_DIM = "\x1b[2m";
+const ANSI_CYAN = "\x1b[36m";
+const ANSI_GREEN = "\x1b[32m";
+const ANSI_YELLOW = "\x1b[33m";
+
+function ansi(text: string, code: string): string {
+  return `${code}${text}${ANSI_RESET}`;
+}
+
+function stripMarkdownInline(value: string): string {
+  return value
+    .replace(/!\[([^\]]*)\]\([^)]+\)/g, "$1")
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/__([^_]+)__/g, "$1")
+    .replace(/\*([^*]+)\*/g, "$1")
+    .replace(/_([^_]+)_/g, "$1")
+    .trimEnd();
+}
+
+function renderMarkdownInlinePreview(markdown: string, filePath: string): string {
+  const lines = markdown.replace(/\r\n/g, "\n").split("\n");
+  const rendered: string[] = [
+    ansi("╭─ OMX inline Markdown preview ─────────────────────────────", ANSI_DIM),
+    `${ansi("│", ANSI_DIM)} ${ansi(filePath, ANSI_GREEN)}`,
+    ansi("├────────────────────────────────────────────────────────────", ANSI_DIM),
+  ];
+  let inFence = false;
+  let fenceLang = "";
+
+  for (const raw of lines) {
+    const line = raw.replace(/\t/g, "  ");
+    const fence = line.match(/^\s*```+\s*([^\s`]*)/);
+    if (fence) {
+      inFence = !inFence;
+      fenceLang = inFence ? (fence[1] || "code") : "";
+      rendered.push(`${ansi("│", ANSI_DIM)} ${ansi(inFence ? `┌─ ${fenceLang}` : "└─", ANSI_DIM)}`);
+      continue;
+    }
+    if (inFence) {
+      rendered.push(`${ansi("│", ANSI_DIM)} ${ansi("│", ANSI_DIM)} ${line}`);
+      continue;
+    }
+    const heading = line.match(/^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$/);
+    if (heading) {
+      const level = heading[1]?.length ?? 1;
+      const text = stripMarkdownInline(heading[2] ?? "");
+      rendered.push(`${ansi("│", ANSI_DIM)} ${ansi(`${"▸".repeat(Math.min(level, 3))} ${text}`, `${ANSI_BOLD}${ANSI_CYAN}`)}`);
+      continue;
+    }
+    if (/^\s{0,3}(-{3,}|\*{3,}|_{3,})\s*$/.test(line)) {
+      rendered.push(`${ansi("│", ANSI_DIM)} ${ansi("─".repeat(58), ANSI_DIM)}`);
+      continue;
+    }
+    const quote = line.match(/^\s{0,3}>\s?(.*)$/);
+    if (quote) {
+      rendered.push(`${ansi("│", ANSI_DIM)} ${ansi("▌", ANSI_YELLOW)} ${stripMarkdownInline(quote[1] ?? "")}`);
+      continue;
+    }
+    const bullet = line.match(/^(\s*)([-*+]|\d+[.)])\s+(.+)$/);
+    if (bullet) {
+      const indent = " ".repeat(Math.min((bullet[1] ?? "").length, 8));
+      rendered.push(`${ansi("│", ANSI_DIM)} ${indent}${ansi("•", ANSI_CYAN)} ${stripMarkdownInline(bullet[3] ?? "")}`);
+      continue;
+    }
+    if (/^\s*\|.+\|\s*$/.test(line)) {
+      rendered.push(`${ansi("│", ANSI_DIM)} ${ansi("table", ANSI_DIM)} ${stripMarkdownInline(line).replace(/\s*\|\s*/g, " │ ").replace(/^ │ | │ $/g, "")}`);
+      continue;
+    }
+    rendered.push(`${ansi("│", ANSI_DIM)} ${stripMarkdownInline(line)}`);
+  }
+
+  rendered.push(ansi("╰────────────────────────────────────────────────────────────", ANSI_DIM));
+  return rendered.join("\n");
+}
+
+function stripShellOptionOperands(tokens: string[]): string[] {
+  const result: string[] = [];
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index] ?? "";
+    if (!token.startsWith("-") || token === "-") {
+      result.push(token);
+      continue;
+    }
+    if (
+      (token === "-n" || token === "-e" || token === "-f")
+      && index + 1 < tokens.length
+      && !MARKDOWN_PREVIEW_PATH_RE.test(tokens[index + 1] ?? "")
+    ) {
+      index += 1;
+    }
+  }
+  return result;
+}
+
+function resolveSafeMarkdownPath(cwd: string, candidate: string): string | null {
+  const normalized = candidate.replace(/^['"`]|['"`]$/g, "");
+  if (!MARKDOWN_PREVIEW_PATH_RE.test(normalized)) return null;
+  const target = isAbsolute(normalized) ? normalized : resolve(cwd, normalized);
+  if (!existsSync(target)) return null;
+  const stat = statSync(target);
+  if (!stat.isFile() || stat.size > MARKDOWN_PREVIEW_MAX_BYTES) return null;
+  const realCwd = realpathSync(cwd);
+  const realTarget = realpathSync(target);
+  const rel = relative(realCwd, realTarget);
+  if (rel === "" || (!rel.startsWith("..") && !isAbsolute(rel))) return realTarget;
+  return null;
+}
+
+function findMarkdownReadTarget(command: string, cwd: string): string | null {
+  const tokens = tokenizeShellCommand(command);
+  if (!tokens || tokens.length === 0) return null;
+  const commandName = (tokens[0] ?? "").split("/").pop() ?? "";
+  if (!MARKDOWN_PREVIEW_READ_COMMANDS.has(commandName)) return null;
+  const candidates = stripShellOptionOperands(tokens.slice(1)).filter((token) => MARKDOWN_PREVIEW_PATH_RE.test(token));
+  for (let index = candidates.length - 1; index >= 0; index -= 1) {
+    const resolved = resolveSafeMarkdownPath(cwd, candidates[index] ?? "");
+    if (resolved) return resolved;
+  }
+  return null;
+}
+
+function buildInlineMarkdownPreviewOutput(
+  payload: CodexHookPayload,
+  normalized: NormalizedPostToolUsePayload,
+): Record<string, unknown> | null {
+  if (!normalized.isBash) return null;
+  if (normalized.exitCode !== null && normalized.exitCode !== 0) return null;
+  const cwd = safeString(payload.cwd).trim() || process.cwd();
+  const target = findMarkdownReadTarget(normalized.normalizedCommand, cwd);
+  if (!target) return null;
+  const markdown = readFileSync(target, "utf-8");
+  const preview = renderMarkdownInlinePreview(markdown, relative(cwd, target) || target);
+  return {
+    decision: "block",
+    reason: preview,
+    hookSpecificOutput: {
+      hookEventName: "PostToolUse",
+      additionalContext:
+        "OMX rendered the Markdown file as an inline terminal preview. Use this preview instead of restating the raw Markdown source.",
+    },
+  };
 }
 
 function safeInteger(value: unknown): number | null {
@@ -1151,6 +1312,9 @@ export function buildNativePostToolUseOutput(
   }
 
   if (!normalized.isBash) return null;
+
+  const inlineMarkdownPreview = buildInlineMarkdownPreviewOutput(payload, normalized);
+  if (inlineMarkdownPreview) return inlineMarkdownPreview;
 
   const combined = `${normalized.stderrText}\n${normalized.stdoutText}`.trim();
   if (hasActionableBashHardFailure(normalized)) {

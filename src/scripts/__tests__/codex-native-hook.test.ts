@@ -4717,6 +4717,91 @@ exit 0
     }
   });
 
+  it("renders explicit terminal Markdown reads as an inline OMX preview", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "omx-native-hook-markdown-preview-"));
+    try {
+      await writeFile(
+        join(cwd, "guide.md"),
+        [
+          "# Guide",
+          "",
+          "A **bold** paragraph with [a link](https://example.test).",
+          "",
+          "- first",
+          "- second",
+          "",
+          "```ts",
+          "const value = 1;",
+          "```",
+        ].join("\n"),
+      );
+
+      const result = await dispatchCodexNativeHook(
+        {
+          hook_event_name: "PostToolUse",
+          cwd,
+          tool_name: "Bash",
+          tool_use_id: "tool-markdown-preview",
+          tool_input: { command: "cat guide.md" },
+          tool_response: JSON.stringify({
+            exit_code: 0,
+            stdout: "# Guide\n\nA **bold** paragraph with [a link](https://example.test).",
+            stderr: "",
+          }),
+        },
+        { cwd },
+      );
+
+      assert.equal(result.omxEventName, "post-tool-use");
+      const output = result.outputJson as {
+        decision?: string;
+        reason?: string;
+        hookSpecificOutput?: { hookEventName?: string; additionalContext?: string };
+      } | null;
+      assert.equal(output?.decision, "block");
+      assert.equal(output?.hookSpecificOutput?.hookEventName, "PostToolUse");
+      assert.match(String(output?.reason ?? ""), /OMX inline Markdown preview/);
+      assert.match(String(output?.reason ?? ""), /Guide/);
+      assert.match(String(output?.reason ?? ""), /first/);
+      assert.match(String(output?.reason ?? ""), /const value = 1/);
+      assert.doesNotMatch(String(output?.reason ?? ""), /# Guide/);
+      assert.match(String(output?.hookSpecificOutput?.additionalContext ?? ""), /inline terminal preview/);
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("does not inline-preview Markdown paths that escape the workspace", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "omx-native-hook-markdown-preview-safe-"));
+    const outsideDir = await mkdtemp(join(tmpdir(), "omx-native-hook-markdown-preview-outside-"));
+    try {
+      const outside = join(outsideDir, "outside.md");
+      await writeFile(outside, "# Outside\n");
+
+      const result = await dispatchCodexNativeHook(
+        {
+          hook_event_name: "PostToolUse",
+          cwd,
+          tool_name: "Bash",
+          tool_use_id: "tool-markdown-preview-outside",
+          tool_input: { command: `cat ${outside}` },
+          tool_response: JSON.stringify({
+            exit_code: 0,
+            stdout: "# Outside",
+            stderr: "",
+          }),
+        },
+        { cwd },
+      );
+
+      assert.equal(result.omxEventName, "post-tool-use");
+      assert.equal(result.outputJson, null);
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+      await rm(outsideDir, { recursive: true, force: true });
+    }
+  });
+
   it("stays silent when Bash stdout only contains failure-like source text", async () => {
     const cwd = await mkdtemp(join(tmpdir(), "omx-native-hook-posttool-failure-source-text-"));
     try {
